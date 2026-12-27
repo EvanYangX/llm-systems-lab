@@ -1,6 +1,6 @@
-# LLM Systems Lab
+# LLM Systems Lab · PyTorch 训练性能实验
 
-[English](README.md) · [MiniGPT 源码](Chapter1/multi_head_attention.py) · [实验脚本](benchmarks/attention.py) · [原始测量数据](benchmarks/rtx4060.json)
+[English](README.md) · [MiniGPT 源码](Chapter1/multi_head_attention.py) · [实验脚本](benchmarks/attention.py) · [原始测量数据](benchmarks/rtx4060.json) · [EvanYangX/llm-systems-lab](https://github.com/EvanYangX/llm-systems-lab)
 
 **把注意力算子换成更快的实现，整个 Transformer 层能快多少？**
 
@@ -23,9 +23,11 @@
 
 ## 复现实验
 
-使用 Python 3.12 和[适合本机的 PyTorch 版本](https://pytorch.org/get-started/locally/)。激活虚拟环境后，在仓库根目录运行下列命令。已有可用环境时可跳过安装步骤。
+使用 Python 3.12 和[适合本机的 PyTorch 版本](https://pytorch.org/get-started/locally/)。激活虚拟环境后，克隆仓库并运行测试与基准实验。已有可用环境时可跳过安装步骤。
 
 ```bash
+git clone https://github.com/EvanYangX/llm-systems-lab.git
+cd llm-systems-lab
 python -m pip install torch==2.11.0
 python -m unittest discover -s tests -v
 python -m benchmarks.attention

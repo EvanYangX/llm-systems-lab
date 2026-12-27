@@ -1,6 +1,6 @@
-# LLM Systems Lab
+# LLM Systems Lab · PyTorch training benchmarks
 
-[中文](README.zh-CN.md) · [MiniGPT](Chapter1/multi_head_attention.py) · [Benchmark](benchmarks/attention.py) · [Raw measurements](benchmarks/rtx4060.json)
+[中文](README.zh-CN.md) · [MiniGPT](Chapter1/multi_head_attention.py) · [Benchmark](benchmarks/attention.py) · [Raw measurements](benchmarks/rtx4060.json) · [EvanYangX/llm-systems-lab](https://github.com/EvanYangX/llm-systems-lab)
 
 **How much of a faster attention operation survives inside a Transformer block?**
 
@@ -23,9 +23,11 @@ These are median wall times from one Windows run with Python 3.12.14, PyTorch 2.
 
 ## Reproduce
 
-Use Python 3.12 and a [PyTorch build for your platform](https://pytorch.org/get-started/locally/). The following commands run from the repository root in an activated virtual environment. Skip the install line when using a compatible preinstalled build.
+Use Python 3.12 and a [PyTorch build for your platform](https://pytorch.org/get-started/locally/). Activate a virtual environment, clone the repository and run the tests and benchmark. Skip the install line when using a compatible preinstalled build.
 
 ```bash
+git clone https://github.com/EvanYangX/llm-systems-lab.git
+cd llm-systems-lab
 python -m pip install torch==2.11.0
 python -m unittest discover -s tests -v
 python -m benchmarks.attention
