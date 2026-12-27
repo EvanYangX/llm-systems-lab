@@ -1,9 +1,13 @@
+"""A small decoder for studying operations on synthetic token IDs."""
+
+import argparse
+import math
+import time
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import math
-import os
-import time
+
 
 class RoPE(nn.Module):
     def __init__(
@@ -33,7 +37,7 @@ class RoPE(nn.Module):
         assert D == self.head_dim, "Head dimension mismatch"
         if S + offset > self.max_seq_len:
             raise ValueError("Sequence length exceeds maximum length for RoPE")
-        
+
         cos = self.cos_cache[offset : offset + S][None, None, :, :] # (1, 1, S, D/2)
         sin = self.sin_cache[offset : offset + S][None, None, :, :] # (1, 1, S, D/2)
 
@@ -49,6 +53,23 @@ class RoPE(nn.Module):
         return out
 
 
+def attention(q, k, v, *, causal=True, dropout_p=0.0, implementation="eager"):
+    """Scaled dot-product attention on [batch, heads, sequence, head_dim]."""
+    if implementation == "sdpa":
+        return F.scaled_dot_product_attention(
+            q, k, v, is_causal=causal, dropout_p=dropout_p
+        )
+    if implementation != "eager":
+        raise ValueError(f"Unknown attention implementation: {implementation}")
+
+    scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(q.size(-1)))
+    if causal:
+        mask = torch.ones(scores.shape[-2:], device=q.device, dtype=torch.bool).triu(1)
+        scores = scores.masked_fill(mask, float("-inf"))
+    weights = F.softmax(scores, dim=-1)
+    return torch.matmul(F.dropout(weights, p=dropout_p), v)
+
+
 class MultiHeadAttention(nn.Module):
     def __init__(
         self,
@@ -59,6 +80,7 @@ class MultiHeadAttention(nn.Module):
         use_rope: bool = True,
         rope_base: float = 10000.0,
         rope_max_seq_len: int = 2048,
+        implementation: str = "eager",
     ):
         super().__init__()
 
@@ -67,25 +89,25 @@ class MultiHeadAttention(nn.Module):
         self.d_model = d_model
         self.num_heads = num_heads
         self.head_dim = d_model // num_heads
-        self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.implementation = implementation
 
         # Linear Projections for Q, K, V
         self.q_proj = nn.Linear(d_model, d_model, bias=bias)
         self.k_proj = nn.Linear(d_model, d_model, bias=bias)
         self.v_proj = nn.Linear(d_model, d_model, bias=bias)
-        
+
         # Output Projection
         self.out_proj = nn.Linear(d_model, d_model, bias=bias)
 
         # Dropout
-        self.attn_dropout = nn.Dropout(dropout)
-        
+        self.attn_dropout = dropout
+
         # RoPE only for Q, K
         self.use_rope = use_rope
         if self.use_rope:
             self.rope = RoPE(self.head_dim, base=rope_base, max_seq_len=rope_max_seq_len)
-        
-        
+
+
     def forward(
         self,
         query: torch.Tensor,
@@ -109,33 +131,30 @@ class MultiHeadAttention(nn.Module):
         Q = self.q_proj(query)  # (batch_size, seq_len, d_model)
         K = self.k_proj(key)    # (batch_size, seq_len, d_model)
         V = self.v_proj(value)  # (batch_size, seq_len, d_model)
-        
+
         # Reshape for multi-head attention
-        Q = Q.view(B, S, self.num_heads, self.head_dim).transpose(1, 2)  # (batch_size, num_heads, seq_len, head_dim)  
+        Q = Q.view(B, S, self.num_heads, self.head_dim).transpose(1, 2)  # (batch_size, num_heads, seq_len, head_dim)
         K = K.view(B, S, self.num_heads, self.head_dim).transpose(1, 2)  # (batch_size, num_heads, seq_len, head_dim)
         V = V.view(B, S, self.num_heads, self.head_dim).transpose(1, 2)  # (batch_size, num_heads, seq_len, head_dim)
 
         # if using RoPE, apply to Q and K
         if self.use_rope:
             Q = self.rope(Q, offset=offset)
-            K = self.rope(K, offset=offset)   
-        
-        # Scaled Dot-Product Attention
-        scores = torch.matmul(Q, K.transpose(-2, -1)) * self.scale  # (batch_size, num_heads, seq_len, seq_len)
-        if causal:
-            mask = torch.triu(torch.ones(S, S, device=scores.device, dtype=torch.bool), diagonal=1)  # [S,S]
-            scores = scores.masked_fill(mask, float("-inf"))
-        attn_score = F.softmax(scores, dim=-1) # (batch_size, num_heads, seq_len, seq_len)
-        attn_score = self.attn_dropout(attn_score)
-        attn_output = torch.matmul(attn_score, V)  # (batch_size, num_heads, seq_len, head_dim)
+            K = self.rope(K, offset=offset)
+
+        attn_output = attention(
+            Q, K, V, causal=causal,
+            dropout_p=self.attn_dropout if self.training else 0.0,
+            implementation=self.implementation,
+        )
 
         # Concatenate heads and project
         attn_output = attn_output.transpose(1, 2).contiguous().view(B, S, self.d_model)  # (batch_size, seq_len, d_model)
         output = self.out_proj(attn_output)  # (batch_size, seq_len, d_model)
 
-        return output         
-        
-        
+        return output
+
+
 class FeedForward(nn.Module):
     def __init__(
         self,
@@ -144,12 +163,12 @@ class FeedForward(nn.Module):
         dropout: float = 0.1,
     ):
         super().__init__()
-        
+
         self.w1 = nn.Linear(d_model, d_ff)
         self.w2 = nn.Linear(d_model, d_ff)
         self.w3 = nn.Linear(d_ff, d_model)
         self.dropout = nn.Dropout(dropout)
-        
+
     def forward(self, x: torch.Tensor):
         """
         Forward pass for feed-forward network.
@@ -158,8 +177,9 @@ class FeedForward(nn.Module):
         Returns:
             output: Tensor of shape (batch_size, seq_len, d_model)
         """
-        
+
         return self.w3(self.dropout(F.silu(self.w1(x)) * self.w2(x)))
+
 
 class Transformer(nn.Module):
     def __init__(
@@ -168,19 +188,25 @@ class Transformer(nn.Module):
         num_heads: int = 8,
         d_ff: int = 2048,
         dropout: float = 0.1,
+        rope_max_seq_len: int = 2048,
+        implementation: str = "eager",
     ):
         super().__init__()
-        
-        self.mha = MultiHeadAttention(d_model, num_heads, dropout)
+
+        self.mha = MultiHeadAttention(
+            d_model, num_heads, dropout,
+            rope_max_seq_len=rope_max_seq_len,
+            implementation=implementation,
+        )
         self.ffn = FeedForward(d_model, d_ff, dropout)
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
-        
+
     def forward(
         self,
         x: torch.Tensor,
-        offset : int = 0,
+        offset: int = 0,
     ):
         """
         Forward pass for Transformer block.
@@ -190,14 +216,17 @@ class Transformer(nn.Module):
             output: Tensor of shape (batch_size, seq_len, d_model)
         """
         # Pre-LN attention
-        attn_out = self.mha(self.norm1(x), self.norm1(x), self.norm1(x), causal=True, offset=offset)
+        norm = self.norm1(x)
+        attn_out = self.mha(norm, norm, norm, causal=True, offset=offset)
         x = x + self.dropout(attn_out)
 
         # Pre-LN FFN
         ffn_out = self.ffn(self.norm2(x))
         x = x + self.dropout(ffn_out)
-        
+
         return x
+
+
 class MiniGPT(nn.Module):
     """
     a Mini GPT model with multi-head attention and feed-forward layers.
@@ -211,6 +240,7 @@ class MiniGPT(nn.Module):
         n_layers: int = 4,
         dropout: float = 0.1,
         rope_max_seq_len: int = 2048,
+        implementation: str = "eager",
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -220,15 +250,18 @@ class MiniGPT(nn.Module):
         self.drop = nn.Dropout(dropout)
 
         self.blocks = nn.ModuleList([
-            Transformer(d_model=d_model, num_heads=num_heads, d_ff=d_ff, dropout=dropout)
+            Transformer(d_model=d_model, num_heads=num_heads, d_ff=d_ff, dropout=dropout,
+                        rope_max_seq_len=rope_max_seq_len, implementation=implementation)
             for _ in range(n_layers)
         ])
 
         self.ln_f = nn.LayerNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
 
-        # weight tying
+        # The shared embedding also projects the final hidden state to logits.
+        # A unit-scale initialization here would make repeated tokens dominate.
         self.lm_head.weight = self.tok_emb.weight
+        nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
 
     def forward(self, idx: torch.Tensor):
         """
@@ -271,7 +304,7 @@ def estimate_metrics(model, device, vocab_size, seq_len, batches=50, batch_size=
         total_loss += loss.item()
 
     avg_loss = total_loss / total_tokens
-    ppl = math.exp(min(20.0, avg_loss))  # overflow safeguard
+    ppl = math.exp(avg_loss) if avg_loss < 700 else math.inf
     acc = total_correct / total_tokens
     return avg_loss, ppl, acc
 
@@ -293,18 +326,24 @@ def greedy_generate(model, device, prompt, max_new_tokens=32):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument("--implementation", choices=["eager", "sdpa"], default="eager")
+    args = parser.parse_args()
+    if args.steps < 1:
+        parser.error("--steps must be positive")
     # --------- hyperparameters ----------
     vocab_size = 128        # toy vocab
     seq_len = 64            # sequence length
     batch_size = 64
-    steps = 2000            # training steps
+    steps = args.steps            # training steps
     lr = 3e-4
     weight_decay = 0.1
     grad_clip = 1.0
     log_every = 100
     eval_every = 500
 
-    # model strcuture
+    # model structure
     d_model = 256
     num_heads = 8
     d_ff = 1024
@@ -323,6 +362,7 @@ def main():
         d_ff=d_ff,
         n_layers=n_layers,
         dropout=dropout,
+        implementation=args.implementation,
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
@@ -371,11 +411,10 @@ def main():
         # loss smoothing
         l = loss.item()
         ema_loss = l if ema_loss is None else (0.9 * ema_loss + 0.1 * l)
-        ppl = math.exp(min(20.0, ema_loss))
+        ppl = math.exp(ema_loss) if ema_loss < 700 else math.inf
 
-        if step % log_every == 0 or step == 1:
+        if step % log_every == 0 or step in (1, steps):
             dt = time.time() - t0
-            tok_per_step = batch_size * (seq_len - 1)
             print(
                 f"[train] step {step:5d}/{steps} | "
                 f"loss {l:.4f} (ema {ema_loss:.4f}) | ppl~{ppl:.2f} | acc {acc*100:.2f}% | "
